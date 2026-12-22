@@ -17,6 +17,8 @@ class IndexDeletedJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
+    private const CONFLICT_RETRY_DELAY = 5;
+
     public function __construct(private $indexModel, private $modelId)
     {
         if (config('elasticlens.queue')) {
@@ -33,11 +35,12 @@ class IndexDeletedJob implements ShouldQueue
             $builder = new LensBuilder($this->indexModel);
             $builder->processDelete($this->modelId);
         } catch (QueryException $e) {
-            // 409 version_conflict with "no document was found" means the document
-            // was already deleted (race condition between retries or concurrent jobs).
-            // The desired end state is already achieved — treat as success.
-            if (str_contains($e->getMessage(), 'version_conflict') &&
-                str_contains($e->getMessage(), 'no document was found')) {
+            // Search returns the last refreshed version of a document, so deleting one
+            // that was just written or deleted fails with a 409 version_conflict.
+            // Retry once the index has had time to refresh.
+            if (str_contains($e->getMessage(), 'version_conflict')) {
+                $this->release(self::CONFLICT_RETRY_DELAY);
+
                 return;
             }
             throw $e;
