@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use OpenSearch\Client;
 use PDPhilip\ElasticLens\Database\Connection;
+use PDPhilip\OpenSearch\Exceptions\QueryException;
 use PDPhilip\OpenSearch\OpenClient;
 
 /**
@@ -164,3 +165,29 @@ it('keeps deleteByQuery for broader deletes', function () {
 
     expect(connectionWithClient($client)->delete($query))->toBe(['deleted' => 3]);
 });
+
+it('keeps deleteByQuery when the index or _id is not safe in a url', function (string $index, string $id) {
+    $query = ['index' => $index, 'body' => ['query' => ['term' => ['_id' => ['value' => $id]]]]];
+    $client = Mockery::mock(Client::class);
+    $client->shouldNotReceive('delete');
+    $client->shouldReceive('deleteByQuery')->once()->andReturn(['deleted' => 1]);
+
+    expect(connectionWithClient($client)->delete($query))->toBe(['deleted' => 1]);
+})->with([
+    'wildcard index' => ['tickets*', '1'],
+    'several indexes' => ['tickets,chats', '1'],
+    'parent path' => ['tickets', '..'],
+    'space' => ['tickets', 'a b'],
+    'slash' => ['tickets', 'a/b'],
+    'empty' => ['tickets', ''],
+]);
+
+it('fails when the index is missing', function () {
+    $client = Mockery::mock(Client::class);
+    $client->shouldReceive('delete')->andReturn(['error' => ['type' => 'index_not_found_exception'], 'status' => 404]);
+
+    connectionWithClient($client)->delete([
+        'index' => 'tickets',
+        'body' => ['query' => ['term' => ['_id' => ['value' => 1]]]],
+    ]);
+})->throws(QueryException::class, 'index_not_found_exception');

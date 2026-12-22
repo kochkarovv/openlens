@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace PDPhilip\ElasticLens\Database;
 
 use PDPhilip\OpenSearch\Connection as BaseConnection;
+use PDPhilip\OpenSearch\Exceptions\QueryException;
+use RuntimeException;
 
 /**
  * Extends the pdphilip/opensearch Connection to avoid unnecessary scroll context
@@ -25,6 +27,7 @@ use PDPhilip\OpenSearch\Connection as BaseConnection;
  * delete() does the same. deleteByQuery deletes the version its search returned, so
  * a document written since the last refresh fails with a 409 version conflict, and
  * one created since then is not found at all. A direct delete has neither problem.
+ * It does not find documents behind a multi-index alias or with custom routing.
  */
 class Connection extends BaseConnection
 {
@@ -36,8 +39,8 @@ class Connection extends BaseConnection
             if ($directId !== null) {
                 $directQuery = [
                     'index' => $query['index'],
-                    'id'    => $directId,
-                    'body'  => array_intersect_key($query['body'], array_flip(['script', 'doc'])),
+                    'id' => $directId,
+                    'body' => array_intersect_key($query['body'], array_flip(['script', 'doc'])),
                 ];
 
                 if (isset($query['refresh'])) {
@@ -63,14 +66,14 @@ class Connection extends BaseConnection
         $dsl = $query;
         $directId = $this->extractSingleId($dsl['body']['query'] ?? []);
 
-        if ($directId === null) {
+        if ($directId === null || ! $this->canDeleteDirectly($dsl['index'], $directId)) {
             return parent::delete($query, $bindings);
         }
 
         $directQuery = [
             'index' => $dsl['index'],
             'id' => $directId,
-            // An already deleted document is not an error.
+            // An already deleted document is not an error, see below.
             'client' => ['ignore' => 404],
         ];
 
@@ -80,8 +83,22 @@ class Connection extends BaseConnection
 
         $response = $this->run($directQuery, $bindings, $this->connection->client()->delete(...));
 
+        // The ignored 404 can also mean that the index itself is missing.
+        if (! isset($response['result'])) {
+            throw new QueryException(new RuntimeException((string) json_encode($response)), $directQuery);
+        }
+
         // processDelete() expects ['deleted' => int] (deleteByQuery format).
-        return ['deleted' => ($response['result'] ?? '') === 'deleted' ? 1 : 0];
+        return ['deleted' => $response['result'] === 'deleted' ? 1 : 0];
+    }
+
+    /**
+     * A direct delete puts the index and the _id in the url. It cannot target several
+     * indexes, and an _id such as '..' or 'a b' can resolve to something else.
+     */
+    private function canDeleteDirectly(string $index, string $id): bool
+    {
+        return strpbrk($index, '*,') === false && preg_match('/^[A-Za-z0-9_-]+$/D', $id) === 1;
     }
 
     /**
