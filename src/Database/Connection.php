@@ -21,6 +21,10 @@ use PDPhilip\OpenSearch\Connection as BaseConnection;
  * When the query targets a single document by _id, this override uses the direct
  * document update API instead (POST /{index}/_update/{id}), which opens no scroll
  * context at all.
+ *
+ * delete() does the same. deleteByQuery deletes the version its search returned, so
+ * a document written since the last refresh fails with a 409 version conflict, and
+ * one created since then is not found at all. A direct delete has neither problem.
  */
 class Connection extends BaseConnection
 {
@@ -53,9 +57,36 @@ class Connection extends BaseConnection
         return $this->run($query, $bindings, $this->connection->$updateMethod(...));
     }
 
+    public function delete($query, $bindings = [])
+    {
+        /** @var array $dsl The driver documents $query as a string but passes an array. */
+        $dsl = $query;
+        $directId = $this->extractSingleId($dsl['body']['query'] ?? []);
+
+        if ($directId === null) {
+            return parent::delete($query, $bindings);
+        }
+
+        $directQuery = [
+            'index' => $dsl['index'],
+            'id' => $directId,
+            // An already deleted document is not an error.
+            'client' => ['ignore' => 404],
+        ];
+
+        if (isset($dsl['refresh'])) {
+            $directQuery['refresh'] = $dsl['refresh'];
+        }
+
+        $response = $this->run($directQuery, $bindings, $this->connection->client()->delete(...));
+
+        // processDelete() expects ['deleted' => int] (deleteByQuery format).
+        return ['deleted' => ($response['result'] ?? '') === 'deleted' ? 1 : 0];
+    }
+
     /**
      * Returns the document _id if the query targets exactly one document by _id,
-     * or null if the query is broader (in which case updateByQuery is still needed).
+     * or null for any other query (which still needs updateByQuery or deleteByQuery).
      */
     private function extractSingleId(array $bodyQuery): ?string
     {
@@ -68,8 +99,10 @@ class Connection extends BaseConnection
         }
 
         // {"bool": {"must": [{"term": {"_id": "some-id"}}]}}
+        // Any other bool clause narrows the query, so the _id alone is not enough.
         if (
             isset($bodyQuery['bool']['must'])
+            && count($bodyQuery['bool']) === 1
             && count($bodyQuery['bool']['must']) === 1
             && isset($bodyQuery['bool']['must'][0]['term']['_id'])
         ) {

@@ -305,8 +305,7 @@ class LensBuilder extends LensIndex
     public function processDelete($id)
     {
         IndexableBuild::deleteState($this->baseModelName, $id, $this->indexModelName);
-        $index = $this->indexModelInstance::find($id);
-        $index?->delete();
+        $this->indexModelInstance::where('id', $id)->delete();
     }
 
     // ----------------------------------------------------------------------
